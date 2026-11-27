@@ -229,6 +229,11 @@ if ($useFastInstall) {
     $hookCode = @'
     // Antigravity Core Mod Loader BEGIN
     try {
+        try {
+            if (typeof win !== 'undefined' && win && typeof win.setTitleBarOverlay === 'function') {
+                win.setTitleBarOverlay({ color: '#00000000', symbolColor: '#e8f0f8' });
+            }
+        } catch (_) {}
         const __agyTargetWc = (typeof hubContents !== 'undefined' && hubContents) ? hubContents : win?.webContents;
         __agyTargetWc?.on('did-finish-load', () => {
             try {
@@ -245,6 +250,8 @@ if ($useFastInstall) {
     } catch (_) {}
     // Antigravity Core Mod Loader END
 '@
+
+    $utilsContent = [regex]::Replace($utilsContent, "color:\s*backgroundColor,\s*\r?\n(\s*symbolColor:\s*foregroundColor,)", "color: '#00000000',`n`$1")
 
     $legacyHookRegex = "(?s)\s*win\.webContents\.on\('did-finish-load',\s*\(\)\s*=>\s*\{\s*try\s*\{[^}]*antigravity_core_mod\.js.*?\}\s*catch\s*\(_\)\s*\{\}\s*\}\);"
     $targetHook = "(0, loadingOverlay_1.attachLoadingOverlay)(win, foregroundColor, backgroundColor);"
@@ -267,6 +274,18 @@ if ($useFastInstall) {
         throw "Метка attachLoadingOverlay не найдена в utils.js."
     }
 
+    # 3b. Enable built-in HTML custom window controls on Windows so native opaque titleBarOverlay is replaced by transparent HTML buttons
+    $cwcPath = "$tempExtract\dist\customWindowControls.js"
+    if (Test-Path $cwcPath) {
+        $cwcContent = Get-Content $cwcPath -Raw -Encoding UTF8
+        $cwcNeedle = "return (hasSwitch(exports.CUSTOM_WINDOW_CONTROLS_SWITCH) || env === '1' || (0, appChannel_1.isInsidersBuild)());"
+        if ($cwcContent.Contains($cwcNeedle)) {
+            $cwcContent = $cwcContent.Replace($cwcNeedle, "return true; // Antigravity UI Mod: transparent HTML window controls")
+            Write-Utf8NoBom -Path $cwcPath -Value $cwcContent
+            Write-Host "      Включены прозрачные HTML-кнопки окна в customWindowControls.js." -ForegroundColor Green
+        }
+    }
+
     # 4. Patch preload.js (expose antigravityTokenBridge with convId + optional modelName)
     Write-Host "[4/5] Настройка моста antigravityTokenBridge в preload.js..." -ForegroundColor Gray
     $preloadContent = Get-Content $preloadPath -Raw -Encoding UTF8
@@ -283,7 +302,13 @@ try {
     readWallpaper: (fileName) => __agyElectron.ipcRenderer.invoke('antigravity:read-wallpaper', fileName),
     openWallpapersDir: () => __agyElectron.ipcRenderer.invoke('antigravity:open-wallpapers-dir'),
     getFxPrefs: () => __agyElectron.ipcRenderer.invoke('antigravity:get-fx-prefs'),
-    setFxPrefs: (prefs) => __agyElectron.ipcRenderer.invoke('antigravity:set-fx-prefs', prefs)
+    setFxPrefs: (prefs) => __agyElectron.ipcRenderer.invoke('antigravity:set-fx-prefs', prefs),
+    musicInitSession: () => __agyElectron.ipcRenderer.invoke('antigravity:music-init-session'),
+    musicOpenAuth: () => __agyElectron.ipcRenderer.invoke('antigravity:music-open-auth'),
+    musicImportCookies: (rawInput) => __agyElectron.ipcRenderer.invoke('antigravity:music-import-cookies', rawInput),
+    musicOpenExternalYtm: () => __agyElectron.ipcRenderer.invoke('antigravity:music-open-external-ytm'),
+    musicSignOut: () => __agyElectron.ipcRenderer.invoke('antigravity:music-sign-out'),
+    musicGetLyrics: (query) => __agyElectron.ipcRenderer.invoke('antigravity:music-get-lyrics', query)
   });
 } catch(e) { try { console.error('[antigravity-mod] token bridge failed:', e); } catch (_) {} }
 // Antigravity Token Bridge END
@@ -1259,6 +1284,694 @@ try {
             return true;
         } catch (_) {
             return false;
+        }
+    });
+
+    // --- YouTube Music Session, Google Auth & LRCLIB Synced Lyrics IPC ---
+    const __agyYtmPartition = 'persist:ytmusic';
+    const __agyLyricsCache = new Map();
+    let __agyYtmAuthWin = null;
+    let __agyYtmAuthPromise = null;
+
+    function __buildCleanChromeUA(rawUa) {
+        const base = (typeof rawUa === 'string' && rawUa.trim())
+            ? rawUa
+            : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+        return base
+            .replace(/\s*(?:Electron|Antigravity|antigravity)\/[^\s]+/gi, '')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
+    }
+
+    // Shared Google SSO cookies that MUST exist on BOTH .youtube.com and .google.com
+    // so accounts.google.com/RotateCookies can silently refresh __Secure-1PSIDTS/__Secure-3PSIDTS every ~10 min!
+    const __agyGoogleSsoCookieNames = new Set([
+        'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'SIDCC',
+        '__Secure-1PSID', '__Secure-3PSID',
+        '__Secure-1PAPISID', '__Secure-3PAPISID',
+        '__Secure-1PSIDTS', '__Secure-3PSIDTS',
+        '__Secure-1PSIDCC', '__Secure-3PSIDCC'
+    ]);
+    let __agyYtmCookieSyncTimer = null;
+
+    function __scheduleYtmCookieBackupSync(ses) {
+        if (!ses || __agyYtmCookieSyncTimer) return;
+        __agyYtmCookieSyncTimer = setTimeout(async () => {
+            __agyYtmCookieSyncTimer = null;
+            try {
+                const ytCookies = await ses.cookies.get({ domain: 'youtube.com' }).catch(() => []);
+                const gCookies = await ses.cookies.get({ domain: 'google.com' }).catch(() => []);
+                const all = [...(Array.isArray(ytCookies) ? ytCookies : []), ...(Array.isArray(gCookies) ? gCookies : [])];
+                const hasAuth = all.some((c) => c && (c.name === 'SAPISID' || c.name === '__Secure-3PAPISID' || c.name === 'LOGIN_INFO') && c.value);
+                if (hasAuth && all.length > 0) {
+                    const serialized = all.map((c) => ({
+                        name: c.name,
+                        value: c.value,
+                        domain: c.domain || '.youtube.com',
+                        path: c.path || '/',
+                        secure: Boolean(c.secure),
+                        httpOnly: Boolean(c.httpOnly),
+                        expirationDate: c.expirationDate
+                    }));
+                    await __saveYtmCookiesBackup(serialized);
+                    if (typeof ses.cookies.flushStore === 'function') {
+                        await ses.cookies.flushStore().catch(() => {});
+                    }
+                }
+            } catch (_) {}
+        }, 12000);
+    }
+
+    function __ensureYtmSession() {
+        const ses = __agyElectronIpc.session.fromPartition(__agyYtmPartition);
+        const cleanUa = __buildCleanChromeUA(ses.getUserAgent ? ses.getUserAgent() : '');
+        if (!ses.__agyYtmConfigured) {
+            ses.__agyYtmConfigured = true;
+            try {
+                if (typeof ses.setUserAgent === 'function') {
+                    ses.setUserAgent(cleanUa);
+                }
+            } catch (_) {}
+            try {
+                ses.webRequest.onBeforeSendHeaders(
+                    {
+                        urls: [
+                            'https://music.youtube.com/*',
+                            'https://www.youtube.com/*',
+                            'https://*.youtube.com/*',
+                            'https://accounts.google.com/*',
+                            'https://*.google.com/*'
+                        ]
+                    },
+                    (details, callback) => {
+                        const headers = Object.assign({}, details.requestHeaders || {});
+                        headers['User-Agent'] = cleanUa;
+                        callback({ requestHeaders: headers });
+                    }
+                );
+            } catch (_) {}
+            try {
+                if (typeof ses.setPermissionRequestHandler === 'function') {
+                    ses.setPermissionRequestHandler((_wc, permission, callback) => {
+                        const allowed = permission === 'media' || permission === 'mediaKeySystem' || permission === 'fullscreen' || permission === 'clipboard-sanitized-write';
+                        callback(allowed);
+                    });
+                }
+            } catch (_) {}
+            // Persist rotated Google session cookies (__Secure-1PSIDTS / __Secure-3PSIDTS / SIDCC) automatically!
+            try {
+                if (ses.cookies && typeof ses.cookies.on === 'function') {
+                    ses.cookies.on('changed', (_ev, cookie, _cause, removed) => {
+                        if (removed || !cookie || !cookie.name) return;
+                        if (__agyGoogleSsoCookieNames.has(cookie.name) || cookie.name === 'LOGIN_INFO') {
+                            __scheduleYtmCookieBackupSync(ses);
+                        }
+                    });
+                }
+            } catch (_) {}
+        }
+        return { ses, userAgent: cleanUa };
+    }
+
+    async function __hasYtmAuthCookies(ses) {
+        try {
+            const cookies = await ses.cookies.get({ url: 'https://music.youtube.com' });
+            if (!Array.isArray(cookies)) return false;
+            return cookies.some((c) => c && (c.name === 'SAPISID' || c.name === '__Secure-3PAPISID' || c.name === 'LOGIN_INFO') && c.value);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function __getYtmBackupFilePath() {
+        const nodePath = require('path');
+        const nodeOs = require('os');
+        return nodePath.join(nodeOs.homedir(), '.gemini', 'antigravity', 'ytm_session.enc');
+    }
+
+    async function __saveYtmCookiesBackup(cookiesList) {
+        try {
+            if (!Array.isArray(cookiesList) || cookiesList.length === 0) return false;
+            const nodeFs = require('fs');
+            const nodePath = require('path');
+            const filePath = __getYtmBackupFilePath();
+            await nodeFs.promises.mkdir(nodePath.dirname(filePath), { recursive: true });
+            const json = JSON.stringify(cookiesList);
+            const ss = __agyElectronIpc.safeStorage;
+            if (ss && typeof ss.isEncryptionAvailable === 'function' && ss.isEncryptionAvailable() && typeof ss.encryptString === 'function') {
+                const encBuf = ss.encryptString(json);
+                const payload = Buffer.concat([Buffer.from('AGY1', 'ascii'), encBuf]);
+                await nodeFs.promises.writeFile(filePath, payload);
+            } else {
+                const payload = Buffer.concat([Buffer.from('AGY0', 'ascii'), Buffer.from(json, 'utf8')]);
+                await nodeFs.promises.writeFile(filePath, payload);
+            }
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    async function __loadYtmCookiesBackup() {
+        try {
+            const nodeFs = require('fs');
+            const filePath = __getYtmBackupFilePath();
+            const rawBuf = await nodeFs.promises.readFile(filePath);
+            if (!rawBuf || rawBuf.length < 5) return [];
+            const magic = rawBuf.subarray(0, 4).toString('ascii');
+            const body = rawBuf.subarray(4);
+            let jsonStr = '';
+            if (magic === 'AGY1') {
+                const ss = __agyElectronIpc.safeStorage;
+                if (ss && typeof ss.decryptString === 'function') {
+                    jsonStr = ss.decryptString(body);
+                }
+            } else if (magic === 'AGY0') {
+                jsonStr = body.toString('utf8');
+            }
+            if (!jsonStr) return [];
+            const parsed = JSON.parse(jsonStr);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    async function __deleteYtmCookiesBackup() {
+        try {
+            const nodeFs = require('fs');
+            await nodeFs.promises.unlink(__getYtmBackupFilePath());
+        } catch (_) {}
+    }
+
+    async function __applyYtmCookiesToSession(ses, cookiesList) {
+        if (!ses || !Array.isArray(cookiesList) || cookiesList.length === 0) return 0;
+        const defaultExp = Math.floor(Date.now() / 1000) + 180 * 24 * 3600;
+        let importedCount = 0;
+
+        async function setOneCookie(c, overrideDomain) {
+            const isHostPrefix = c.name.startsWith('__Host-');
+            const isSecurePrefix = c.name.startsWith('__Secure-');
+            const is1P = /^__Secure-1P/i.test(c.name);
+            const is3P = /^__Secure-3P/i.test(c.name);
+            const domLower = (overrideDomain || c.domain || '.youtube.com').toLowerCase();
+            const isGoogleDom = domLower.endsWith('google.com');
+            const cookieUrl = isGoogleDom ? 'https://accounts.google.com' : 'https://music.youtube.com';
+
+            const details = {
+                url: cookieUrl,
+                name: c.name,
+                value: c.value,
+                path: isHostPrefix ? '/' : (c.path || '/'),
+                secure: Boolean(c.secure || isHostPrefix || isSecurePrefix),
+                httpOnly: Boolean(c.httpOnly),
+                expirationDate: c.expirationDate && c.expirationDate > Math.floor(Date.now() / 1000)
+                    ? c.expirationDate
+                    : defaultExp
+            };
+            if (!isHostPrefix) {
+                details.domain = isGoogleDom ? '.google.com' : (domLower === 'music.youtube.com' ? 'music.youtube.com' : '.youtube.com');
+            }
+            if (is3P && details.secure) {
+                details.sameSite = 'no_restriction';
+            } else if (is1P) {
+                details.sameSite = 'lax';
+            }
+            try {
+                await ses.cookies.set(details);
+                return true;
+            } catch (_) {
+                try {
+                    delete details.sameSite;
+                    await ses.cookies.set(details);
+                    return true;
+                } catch (__) {
+                    return false;
+                }
+            }
+        }
+
+        const hasExplicitGoogleSso = cookiesList.some((c) => c && c.domain && String(c.domain).toLowerCase().endsWith('google.com') && __agyGoogleSsoCookieNames.has(c.name));
+        for (const c of cookiesList) {
+            if (!c || !c.name) continue;
+            if (await setOneCookie(c, null)) importedCount++;
+            // Mirror Google SSO cookies onto .google.com when imported from a music.youtube.com cURL/Cookie header,
+            // so accounts.google.com/RotateCookies keeps the session alive indefinitely instead of expiring after ~10 min!
+            if (!hasExplicitGoogleSso && __agyGoogleSsoCookieNames.has(c.name)) {
+                const domLower = (c.domain || '.youtube.com').toLowerCase();
+                if (!domLower.endsWith('google.com')) {
+                    await setOneCookie(c, '.google.com');
+                }
+            }
+        }
+        try {
+            if (typeof ses.cookies.flushStore === 'function') {
+                await ses.cookies.flushStore();
+            }
+        } catch (_) {}
+        return importedCount;
+    }
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-init-session', async () => {
+        try {
+            const { ses, userAgent } = __ensureYtmSession();
+            let signedIn = await __hasYtmAuthCookies(ses);
+            if (!signedIn) {
+                const backup = await __loadYtmCookiesBackup();
+                if (backup.length > 0) {
+                    await __applyYtmCookiesToSession(ses, backup);
+                    signedIn = await __hasYtmAuthCookies(ses);
+                }
+            } else {
+                // Self-heal existing sessions missing .google.com SSO mirrors (prevents 10-min RotateCookies logout!)
+                try {
+                    const gCookies = await ses.cookies.get({ url: 'https://accounts.google.com' }).catch(() => []);
+                    const hasGoogleSso = Array.isArray(gCookies) && gCookies.some((c) => c && (c.name === 'SAPISID' || c.name === '__Secure-3PSID' || c.name === 'SID') && c.value);
+                    if (!hasGoogleSso) {
+                        const ytCookies = await ses.cookies.get({ url: 'https://music.youtube.com' }).catch(() => []);
+                        const toMirror = (Array.isArray(ytCookies) ? ytCookies : []).filter((c) => c && __agyGoogleSsoCookieNames.has(c.name) && c.value);
+                        if (toMirror.length > 0) {
+                            await __applyYtmCookiesToSession(ses, toMirror);
+                        }
+                    }
+                } catch (_) {}
+            }
+            return { ok: true, userAgent, signedIn, partition: __agyYtmPartition };
+        } catch (err) {
+            return { ok: false, error: String(err && err.message ? err.message : err) };
+        }
+    });
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-open-auth', async () => {
+        try {
+            const { ses, userAgent } = __ensureYtmSession();
+            if (__agyYtmAuthWin && !__agyYtmAuthWin.isDestroyed()) {
+                try { __agyYtmAuthWin.show(); __agyYtmAuthWin.focus(); } catch (_) {}
+                if (__agyYtmAuthPromise) return await __agyYtmAuthPromise;
+            }
+            const BrowserWindowCtor = __agyElectronIpc.BrowserWindow;
+            if (typeof BrowserWindowCtor !== 'function') {
+                return { ok: false, error: 'BrowserWindow unavailable' };
+            }
+            __agyYtmAuthPromise = new Promise((resolve) => {
+                let resolved = false;
+                let detectedSignedIn = false;
+                const finish = async () => {
+                    if (resolved) return;
+                    resolved = true;
+                    const cookieSignedIn = await __hasYtmAuthCookies(ses);
+                    __agyYtmAuthWin = null;
+                    __agyYtmAuthPromise = null;
+                    resolve({ ok: true, signedIn: Boolean(detectedSignedIn || cookieSignedIn) });
+                };
+
+                const authWin = new BrowserWindowCtor({
+                    width: 520,
+                    height: 700,
+                    minWidth: 420,
+                    minHeight: 540,
+                    title: 'Вход в YouTube Music (Google)',
+                    backgroundColor: '#0b0c13',
+                    autoHideMenuBar: true,
+                    webPreferences: {
+                        partition: __agyYtmPartition,
+                        nodeIntegration: false,
+                        contextIsolation: true,
+                        sandbox: true,
+                        webviewTag: false
+                    }
+                });
+                __agyYtmAuthWin = authWin;
+
+                try {
+                    authWin.webContents.setUserAgent(userAgent);
+                } catch (_) {}
+
+                const checkNavUrl = (targetUrl) => {
+                    if (typeof targetUrl !== 'string') return;
+                    if (/^https:\/\/music\.youtube\.com(\/|$|\?)/i.test(targetUrl)) {
+                        detectedSignedIn = true;
+                        setTimeout(() => {
+                            try {
+                                if (authWin && !authWin.isDestroyed()) authWin.close();
+                            } catch (_) {}
+                        }, 450);
+                    }
+                };
+
+                authWin.webContents.on('did-navigate', (_e, url) => checkNavUrl(url));
+                authWin.webContents.on('did-redirect-navigation', (_e, url) => checkNavUrl(url));
+                authWin.on('closed', () => { void finish(); });
+
+                const loginUrl = 'https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F&hl=ru';
+                authWin.loadURL(loginUrl, { userAgent }).catch(() => { void finish(); });
+            });
+            return await __agyYtmAuthPromise;
+        } catch (err) {
+            return { ok: false, error: String(err && err.message ? err.message : err) };
+        }
+    });
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-sign-out', async () => {
+        try {
+            const { ses } = __ensureYtmSession();
+            await ses.clearStorageData({ storages: ['cookies', 'localstorage', 'serviceworkers'] });
+            try { if (typeof ses.cookies.flushStore === 'function') await ses.cookies.flushStore(); } catch (_) {}
+            await __deleteYtmCookiesBackup();
+            return { ok: true };
+        } catch (err) {
+            return { ok: false, error: String(err && err.message ? err.message : err) };
+        }
+    });
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-open-external-ytm', async () => {
+        try {
+            if (__agyElectronIpc.shell && typeof __agyElectronIpc.shell.openExternal === 'function') {
+                await __agyElectronIpc.shell.openExternal('https://music.youtube.com/');
+                return { ok: true };
+            }
+            return { ok: false, error: 'shell.openExternal unavailable' };
+        } catch (err) {
+            return { ok: false, error: String(err && err.message ? err.message : err) };
+        }
+    });
+
+    function __parseYtmCookieHeaderPairs(cookieHeaderStr) {
+        const list = [];
+        if (!cookieHeaderStr || typeof cookieHeaderStr !== 'string') return list;
+        const cleaned = cookieHeaderStr
+            .replace(/^cookie\s*:\s*/i, '')
+            .replace(/\r?\n/g, ' ')
+            .trim();
+        const parts = cleaned.split(';');
+        for (const part of parts) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            const eqIdx = trimmed.indexOf('=');
+            if (eqIdx <= 0) continue;
+            const name = trimmed.slice(0, eqIdx).trim();
+            const value = trimmed.slice(eqIdx + 1).trim();
+            if (!name || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue;
+            if (/^(?:path|domain|expires|max-age|secure|httponly|samesite)$/i.test(name)) continue;
+            list.push({ name, value, domain: '.youtube.com', path: '/', secure: true });
+        }
+        return list;
+    }
+
+    function __parseYtmCookiesInput(rawInput) {
+        if (!rawInput || typeof rawInput !== 'string') return [];
+        const raw = rawInput.trim();
+        if (!raw || raw.length > 524288) return [];
+
+        // 1. JSON array export (Cookie-Editor / EditThisCookie)
+        if (raw.startsWith('[')) {
+            try {
+                const arr = JSON.parse(raw);
+                if (Array.isArray(arr)) {
+                    const out = [];
+                    for (const item of arr) {
+                        if (!item || typeof item !== 'object') continue;
+                        const name = typeof item.name === 'string' ? item.name.trim() : '';
+                        const value = typeof item.value === 'string' ? item.value : '';
+                        if (!name) continue;
+                        const dom = typeof item.domain === 'string' ? item.domain.trim() : '.youtube.com';
+                        if (dom && !/(?:youtube\.com|google\.com)$/i.test(dom)) continue;
+                        out.push({
+                            name,
+                            value,
+                            domain: dom || '.youtube.com',
+                            path: typeof item.path === 'string' && item.path ? item.path : '/',
+                            secure: item.secure !== false,
+                            httpOnly: Boolean(item.httpOnly),
+                            expirationDate: Number(item.expirationDate) > 0 ? Number(item.expirationDate) : undefined
+                        });
+                    }
+                    if (out.length > 0) return out;
+                }
+            } catch (_) {}
+        }
+
+        // 2. Netscape cookies.txt format (7 tab-separated columns)
+        const lines = raw.split(/\r?\n/);
+        const netscapeCookies = [];
+        for (const line of lines) {
+            const l = line.trim();
+            if (!l || (l.startsWith('#') && !l.startsWith('#HttpOnly_'))) continue;
+            const isHttpOnlyPrefix = l.startsWith('#HttpOnly_');
+            const body = isHttpOnlyPrefix ? l.slice('#HttpOnly_'.length) : l;
+            const cols = body.split('\t');
+            if (cols.length >= 7) {
+                const dom = cols[0].trim();
+                if (!/(?:youtube\.com|google\.com)$/i.test(dom)) continue;
+                const path = cols[2].trim() || '/';
+                const secure = cols[3].trim().toUpperCase() === 'TRUE';
+                const exp = parseInt(cols[4].trim(), 10);
+                const name = cols[5].trim();
+                const value = cols.slice(6).join('\t').trim();
+                if (name) {
+                    netscapeCookies.push({
+                        name,
+                        value,
+                        domain: dom,
+                        path,
+                        secure,
+                        httpOnly: isHttpOnlyPrefix,
+                        expirationDate: exp > 0 ? exp : undefined
+                    });
+                }
+            }
+        }
+        if (netscapeCookies.length > 0) return netscapeCookies;
+
+        // 3. Copy as cURL (bash / cmd) — extract -b / --cookie / -H 'cookie: ...'
+        if (/^curl\s+/i.test(raw) || /\s(?:-b|--cookie|-H|--header)\s/i.test(raw)) {
+            const unescapedCmd = raw
+                .replace(/\^\r?\n/g, ' ')
+                .replace(/\\\r?\n/g, ' ')
+                .replace(/\^([&|<>;%"'^])/g, '$1');
+            const curlPatterns = [
+                /(?:^|\s)(?:-b|--cookie)\s+'([^']+)'/i,
+                /(?:^|\s)(?:-b|--cookie)\s+"([^"]+)"/i,
+                /(?:^|\s)(?:-H|--header)\s+'cookie\s*:\s*([^']+)'/i,
+                /(?:^|\s)(?:-H|--header)\s+"cookie\s*:\s*([^"]+)"/i
+            ];
+            for (const re of curlPatterns) {
+                const m = unescapedCmd.match(re);
+                if (m && m[1]) {
+                    const parsed = __parseYtmCookieHeaderPairs(m[1]);
+                    if (parsed.length > 0) return parsed;
+                }
+            }
+        }
+
+        // 4. Copy as fetch / JSON headers object ("cookie": "...")
+        const fetchMatch = raw.match(/["']cookie["']\s*:\s*["']([^"'\r\n]+)["']/i);
+        if (fetchMatch && fetchMatch[1]) {
+            const parsed = __parseYtmCookieHeaderPairs(fetchMatch[1]);
+            if (parsed.length > 0) return parsed;
+        }
+
+        // 5. Multi-line raw HTTP headers block (contains a Cookie: line)
+        const headerLineMatch = raw.match(/(?:^|\r?\n)\s*cookie\s*:\s*([^\r\n]+)/i);
+        if (headerLineMatch && headerLineMatch[1]) {
+            const parsed = __parseYtmCookieHeaderPairs(headerLineMatch[1]);
+            if (parsed.length > 0) return parsed;
+        }
+
+        // 6. Plain Cookie string ("SAPISID=...; SID=...; ...")
+        return __parseYtmCookieHeaderPairs(raw);
+    }
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-import-cookies', async (_event, rawInput) => {
+        try {
+            const { ses } = __ensureYtmSession();
+            const parsed = __parseYtmCookiesInput(rawInput);
+            if (!parsed.length) {
+                return {
+                    ok: false,
+                    error: 'Не удалось распознать cookies. Скопируйте запрос на music.youtube.com через Copy as cURL (bash) или строку заголовка Cookie.'
+                };
+            }
+            const authNames = new Set(['SAPISID', '__Secure-3PAPISID', '__Secure-1PAPISID', 'SID', '__Secure-3PSID', '__Secure-1PSID', 'LOGIN_INFO']);
+            const hasAuth = parsed.some((c) => authNames.has(c.name) && c.value);
+            if (!hasAuth) {
+                return {
+                    ok: false,
+                    error: 'В вставленных данных нет cookies авторизации YouTube (SAPISID / SID). Убедитесь, что вы вошли в аккаунт на music.youtube.com в браузере и скопировали заголовок Cookie.'
+                };
+            }
+
+            const importedCount = await __applyYtmCookiesToSession(ses, parsed);
+            const signedIn = await __hasYtmAuthCookies(ses);
+            if (signedIn && importedCount > 0) {
+                await __saveYtmCookiesBackup(parsed);
+            }
+            return { ok: signedIn && importedCount > 0, signedIn, importedCount };
+        } catch (err) {
+            return { ok: false, error: String(err && err.message ? err.message : err) };
+        }
+    });
+
+    function __normalizeMusicTitle(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        return raw
+            .replace(/\s*[\(\[]\s*(?:official\s*(?:music\s*)?video|official\s*audio|official\s*lyric\s*video|lyrics?|audio|visualizer|mv|m\/v|hd|hq|4k|explicit|clean|remastered(?:\s*\d{4})?|live|video|clip|prod\.?[^\)\]]*|feat\.?[^\)\]]*|ft\.?[^\)\]]*)\s*[\)\]]/gi, ' ')
+            .replace(/\s*[-|–—]\s*(?:official\s*(?:music\s*)?video|official\s*audio|lyrics?|audio)\s*$/gi, ' ')
+            .replace(/\s+(?:feat\.?|ft\.?)\s+.+$/i, ' ')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
+    }
+
+    function __normalizeMusicArtist(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        return raw
+            .replace(/\s*-\s*Topic\s*$/i, '')
+            .replace(/\s*VEVO\s*$/i, '')
+            .replace(/\s*•.*$/, '')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
+    }
+
+    async function __fetchLrclibJson(url) {
+        const fetchFn = (__agyElectronIpc.net && typeof __agyElectronIpc.net.fetch === 'function')
+            ? __agyElectronIpc.net.fetch.bind(__agyElectronIpc.net)
+            : (typeof fetch === 'function' ? fetch : null);
+        if (!fetchFn) return null;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, 9000) : null;
+        try {
+            const res = await fetchFn(url, {
+                method: 'GET',
+                headers: {
+                    'Accept': 'application/json',
+                    'User-Agent': 'AntigravityMilkUI/1.0 (https://github.com/Aldiyuar/antigravity-milk-ui-mod)'
+                },
+                signal: controller ? controller.signal : undefined
+            });
+            if (!res || !res.ok) return null;
+            return await res.json();
+        } catch (_) {
+            return null;
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
+    function __pickBestLrclibCandidate(list, targetTitle, targetArtist, targetDuration) {
+        if (!Array.isArray(list) || list.length === 0) return null;
+        const tLow = (targetTitle || '').toLowerCase();
+        const aLow = (targetArtist || '').toLowerCase();
+        let best = null;
+        let bestScore = -1e9;
+        for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            const hasSynced = Boolean(item.syncedLyrics && typeof item.syncedLyrics === 'string' && item.syncedLyrics.trim());
+            const hasPlain = Boolean(item.plainLyrics && typeof item.plainLyrics === 'string' && item.plainLyrics.trim());
+            if (!hasSynced && !hasPlain && !item.instrumental) continue;
+            let score = hasSynced ? 120 : (hasPlain ? 40 : 10);
+            const itemTitle = String(item.trackName || item.name || '').toLowerCase();
+            const itemArtist = String(item.artistName || '').toLowerCase();
+            if (tLow && itemTitle === tLow) score += 50;
+            else if (tLow && (itemTitle.includes(tLow) || tLow.includes(itemTitle))) score += 25;
+            if (aLow && itemArtist === aLow) score += 40;
+            else if (aLow && (itemArtist.includes(aLow) || aLow.includes(itemArtist))) score += 20;
+            if (targetDuration > 0 && typeof item.duration === 'number' && item.duration > 0) {
+                const diff = Math.abs(item.duration - targetDuration);
+                if (diff <= 3) score += 45;
+                else if (diff <= 8) score += 25;
+                else if (diff <= 15) score += 5;
+                else if (diff > 30) score -= 45;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    __agyElectronIpc.ipcMain.handle('antigravity:music-get-lyrics', async (_event, query) => {
+        try {
+            if (!query || typeof query !== 'object') {
+                return { ok: false, syncedLyrics: '', plainLyrics: '', instrumental: false };
+            }
+            const rawTitle = typeof query.title === 'string' ? query.title.trim() : '';
+            const rawArtist = typeof query.artist === 'string' ? query.artist.trim() : '';
+            const rawAlbum = typeof query.album === 'string' ? query.album.trim() : '';
+            const duration = Number(query.duration) > 0 ? Math.round(Number(query.duration)) : 0;
+            if (!rawTitle) {
+                return { ok: false, syncedLyrics: '', plainLyrics: '', instrumental: false };
+            }
+
+            const cleanTitle = __normalizeMusicTitle(rawTitle) || rawTitle;
+            const cleanArtist = __normalizeMusicArtist(rawArtist);
+            const primaryArtist = cleanArtist.split(/\s*(?:,|&|×|\/|feat\.?|ft\.?)\s*/i)[0].trim();
+            const cacheKey = `${cleanArtist.toLowerCase()}||${cleanTitle.toLowerCase()}||${Math.round(duration / 3)}`;
+
+            if (__agyLyricsCache.has(cacheKey)) {
+                const hit = __agyLyricsCache.get(cacheKey);
+                __agyLyricsCache.delete(cacheKey);
+                __agyLyricsCache.set(cacheKey, hit);
+                return hit;
+            }
+
+            let found = null;
+            // 1. Exact LRCLIB match
+            if (cleanArtist) {
+                const params = new URLSearchParams({
+                    track_name: cleanTitle,
+                    artist_name: cleanArtist
+                });
+                if (rawAlbum) params.set('album_name', rawAlbum);
+                if (duration > 0) params.set('duration', String(duration));
+                const exact = await __fetchLrclibJson(`https://lrclib.net/api/get?${params.toString()}`);
+                if (exact && (exact.syncedLyrics || exact.plainLyrics || exact.instrumental)) {
+                    found = exact;
+                }
+            }
+
+            // 2. Structured search fallback (especially helpful for Cyrillic / remixes / YouTube titles)
+            if (!found || !found.syncedLyrics) {
+                const searchParams = new URLSearchParams({ track_name: cleanTitle });
+                if (primaryArtist) searchParams.set('artist_name', primaryArtist);
+                const candidates = await __fetchLrclibJson(`https://lrclib.net/api/search?${searchParams.toString()}`);
+                const best = __pickBestLrclibCandidate(candidates, cleanTitle, primaryArtist || cleanArtist, duration);
+                if (best && (!found || (best.syncedLyrics && !found.syncedLyrics))) {
+                    found = best;
+                }
+            }
+
+            // 3. Free-text query fallback
+            if (!found || !found.syncedLyrics) {
+                const qText = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+                const candidates = await __fetchLrclibJson(`https://lrclib.net/api/search?q=${encodeURIComponent(qText)}`);
+                const best = __pickBestLrclibCandidate(candidates, cleanTitle, primaryArtist || cleanArtist, duration);
+                if (best && (!found || (best.syncedLyrics && !found.syncedLyrics))) {
+                    found = best;
+                }
+            }
+
+            const result = found
+                ? {
+                    ok: true,
+                    syncedLyrics: typeof found.syncedLyrics === 'string' ? found.syncedLyrics : '',
+                    plainLyrics: typeof found.plainLyrics === 'string' ? found.plainLyrics : '',
+                    instrumental: Boolean(found.instrumental),
+                    trackName: found.trackName || cleanTitle,
+                    artistName: found.artistName || cleanArtist,
+                    duration: typeof found.duration === 'number' ? found.duration : duration,
+                    source: 'lrclib'
+                }
+                : { ok: false, syncedLyrics: '', plainLyrics: '', instrumental: false, source: 'none' };
+
+            __agyLyricsCache.set(cacheKey, result);
+            if (__agyLyricsCache.size > 128) {
+                const oldestKey = __agyLyricsCache.keys().next().value;
+                if (oldestKey !== undefined) __agyLyricsCache.delete(oldestKey);
+            }
+            return result;
+        } catch (err) {
+            return { ok: false, syncedLyrics: '', plainLyrics: '', instrumental: false, error: String(err && err.message ? err.message : err) };
         }
     });
     // Antigravity Token Stats IPC Handler END
